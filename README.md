@@ -1849,282 +1849,423 @@ Debezium читает только подтверждённые изменени
 
 ## 11. Нагрузка и серверы
 
-Расчёт опирается на пиковые RPS из §2: внешний поток составляет **48 127,80 запросов/с**. Gateway принимает весь этот поток. Строки backend-сервисов показывают разложение тех же пользовательских запросов по операциям; суммировать их RPS с RPS gateway как внешний трафик нельзя. Для вычисления CPU бюджета нагрузка каждого backend-сервиса считается отдельно.
+Это предварительный capacity plan, а не результат испытаний проектируемой системы. Архитектура, продуктовая нагрузка, логическое шардирование, RF и два уровня резервирования ingress сохранены. ТБ/ГБ для потоков и дисков — десятичные; RAM — ГиБ. Kubernetes `request` участвует в планировании, `limit` является потолком и не гарантирует физическую мощность.
 
-Официальная документация Kubernetes не задаёт соответствие RPS и CPU: его нельзя получить из README или из настроек Kubernetes без измерения конкретного приложения. Она определяет, что `request` участвует в решении scheduler о размещении pod, а `limit` задаёт жёсткий потолок CPU, который на Linux обеспечивается throttling. Поэтому производительность на ядро в таблицах ниже — **не норматив Kubernetes и не измеренный результат**, а исходная гипотеза проекта. Для закупочного расчёта её нужно заменить меньшим из заявленной гипотезы и измеренного устойчивого throughput на целевом CPU при соблюдении p95 latency SLA. В CPU-based HPA утилизация CPU рассчитывается относительно request, поэтому фактические requests на pod также должны быть определены до настройки порога масштабирования. См. [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) и [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/).
+### 11.1. Исходные данные и методика расчёта
 
-$$
-CPU_{base,i}=\frac{RPS_{peak,i}}{C_i}, \qquad
-CPU_{request,i}=1{,}25\cdot CPU_{base,i}, \qquad
-CPU_{limit,i}=2\cdot CPU_{request,i},
-$$
+| Параметр | Значение | Источник |
+|---|---:|---|
+| MAU / DAU / активные покупатели | 84 / 44 / 67,3 млн | §§2, 5.2 |
+| API average / peak | 9 625,56 / 48 127,80 RPS | §§2, 4.3 |
+| Трафик | API egress 6,78 Гбит/с; CDN 828,66 Гбит/с peak | §§2–4 |
+| Пиковые endpoints | карточка 15 277,78; scroll 10 185,19; каталог/поиск по6 111,11; checkout285,19 RPS | §2 |
+| SQL peak | products 42 777,78 reads и855,57 writes/s; orders570,38 writes/s +1 711,14 order_items/s | §§5.2–5.3 |
+| Асинхронные потоки | actions3 430,37/17 151,85; impressions3 055,56/15 277,78; stock171,12/855,57 EPS | §§5.2, 5.4 |
+| Данные | PostgreSQL57,14ТБ; 200м товаров; 600м фото; исходные изображения120ТБ | §§2, 5.2, 5.7 |
+| PostgreSQL topology | orders128 vshards/16 masters; products64/8; reviews16/4; carts6; RF3 | §§6.2, 6.5 |
+| Kafka / ClickHouse | RF3, min ISR2, 48 partitions/topic, retention72ч; ClickHouse8×2 | §§6.5–6.6 |
+| Площадки | M1 25%, M2 20%, СПб10%, Краснодар20%, Новосибирск20%, Владивосток5%; 2 зоны/DC | §§3–4, 9 |
+| Отказоустойчивость | ingress2N в каждой зоне; API N+1 и min2 pod/DC; заказам RPO0, promotion≤15мин | §§4, 9 |
+| Backup | PG weekly full + daily differential + continuous WAL,35д; CH daily; OpenSearch snapshots; Redis profile daily RDB | §6.10 |
 
-где `C_i` — принятая производительность одного CPU-ядра из таблицы, а для операций с разной стоимостью CPU рассчитывается сумма `RPS_j / C_j` по типам операций. Коэффициент `1,25` — проектный запас 25% на вариативность нагрузки и погрешность модели, а не рекомендация Kubernetes. Его следует заменить запасом, выведенным из измеренного p95/p99 профиля и сценария отказа. Значения CPU в таблицах — суммарные бюджеты сервиса, а не request одного pod: число реплик и request на pod задаются после выбора размера pod и проверки горизонтального масштабирования. `limit = 2 × request` оставлен только как расчётная верхняя граница burst для оценки ёмкости; документация Kubernetes не рекомендует такое соотношение. Поскольку CPU limit вызывает throttling, его значение (либо отсутствие limit) нужно проверить нагрузочным тестом на целевом latency.
+Пиковая нагрузка задаёт производительность, средняя — накопление данных. В site sizing используются заданные максимальные доли при отказе другого ДЦ: 31,25%, 26,67%, 13,33%, 26,67%, 26,67%, 6,67%. Это независимые сценарии, не единый глобальный пик. Внешние HTTP RPS не суммируются с backend RPS; затраты CPU считаются на каждом компоненте. SQL QPS, обработанные строки и физические IOPS не считаются эквивалентными.
 
-### 11.1. Расчёт CPU request и планового limit по сервисам
+**Противоречия и допущения.** В §5.2 для products указано42 777,78 reads/s, а §5.3 выводит427,78/s от исходных8 555,56 и hit95%. Прямой расчёт по peak даёт `42 777,78×(1−0,95)=2 138,89 QPS`. Для DB sizing использовано2 138,89, для CPU полного service — fan-out §5.2. При наличии нескольких уровней cache miss rates перемножаются, но второй hit rate не задан. §2 использует CDN hit80%, §5.7 —90%; оба сценария сохранены, основной финансовый —80%. §6.2/§10 задают8 product masters, §6.5 упоминает два дополнительных master без размещения; сохранены8. §5.2 размер pickup_points равен60МБ=`0,000060ТБ`, не60ГБ. В §6.10 и §9 **присутствует** синхронный PostgreSQL quorum: `synchronous_mode=quorum`, `synchronous_node_count=1`, `synchronous_mode_strict=true`, `synchronous_commit=on`; для RPO0 подтверждающий standby должен быть в другом ДЦ, что влияет на commit RTT. §6.10 не задаёт коэффициент сжатия и ежедневный объём differential backup. §6.5 не задаёт срок локального хранения stock в ClickHouse; принят расчётный срок30 дней с последующей выгрузкой в S3 по схеме проекта. Anycast/BGP не гарантирует точные доли.
 
-В таблице `CPU request` — исходная сумма запросов CPU для всего сервиса при пиковом RPS §2. `CPU limit` — исключительно плановая оценка верхней границы, равная двум requests; это не готовая настройка манифеста Kubernetes. Суффикс `/CPU` в колонке производительности означает операций в секунду на одно CPU-ядро. Например, для gateway: `48 127,80 / 1 200 × 1,25 = 50,13 CPU request`. Для сервисов с несколькими видами операций сначала складываются их базовые CPU: например, для auth `84,03 / 150 + 1,25 / 20`, затем сумма умножается на 1,25.
+CPU throughput, latency, popularity, компрессия, рост версий и коммерческие цены ниже явно обозначены как допущения, не измерения. 30% CPU margin, N+1, 15% OS reserve и 70% disk fill — разные факторы и не повторяются в формулах. Физические CPU cores не приравниваются к облачным vCPU.
 
-| Сервис | Пиковая нагрузка из §2 | Целевая производительность | CPU request | CPU limit |
-|---|---:|---:|---:|---:|
-| Gateway | 48 127,80 RPS | 1 200 RPS/CPU | 50,13 | 100,26 |
-| Auth | 84,03 авторизации + 1,25 регистрации RPS | 150 / 20 RPS/CPU | 0,78 | 1,56 |
-| Recommendations | 5 092,59 первых загрузок + 10 185,19 скроллов RPS | 250 RPS/CPU | 76,39 | 152,78 |
-| Catalog | 6 111,11 RPS | 600 RPS/CPU | 12,73 | 25,46 |
-| Search | 6 111,11 RPS | 250 RPS/CPU | 30,56 | 61,12 |
-| Product | 15 277,78 RPS | 600 RPS/CPU | 31,83 | 63,66 |
-| Cart | 1 018,52 добавлений + 509,26 изменений RPS | 120 RPS/CPU | 15,91 | 31,82 |
-| Pickup points | 381,94 RPS | 300 RPS/CPU | 1,59 | 3,18 |
-| Order | 285,19 RPS | 80 RPS/CPU | 4,46 | 8,92 |
-| Reviews | 3 055,56 чтений + 14,26 записей RPS | 400 / 80 RPS/CPU | 9,77 | 19,54 |
-| **Итого API-сервисы** | **внешний пик 48 127,80 RPS; строки CPU суммируются** | — | **234,15** | **468,30** |
+### 11.2. Расчёт ресурсов микросервисов
 
-Асинхронные обработчики масштабируются по потоку событий. Их ресурсы добавляются к API-сервисам. В таблице показаны исходные проектные гипотезы throughput; полный внешний RPS используется как консервативная верхняя граница, но не означает, что каждый запрос порождает событие каждого типа. До закупки поток уточняется по матрице `endpoint → topic → число событий`, а throughput — отдельным тестом consumer с реальным размером сообщения и целевым consumer lag.
+`CPU_base=Σ(RPS_j/Performance_j)`, `CPU_request=1,3×CPU_base`. На сервис в каждом ДЦ: `RPS_local=RPS_peak×peak_share`; `N_pod=max(2, ceil(CPU_local/CPU_request_pod)+1)`. Последний pod — локальный N+1. Product CPU учитывает SQL fan-out, а не один pod на внешний запрос. Envoy исключён из Kubernetes: ниже он считается в ingress.
 
-| Фоновый сервис | Расчётный поток | Проектная производительность | CPU request | CPU limit |
-|---|---:|---:|---:|---:|
-| Event ingest | до 48 127,80 событий/с | 1 500 событий/с/CPU | 40,11 | 80,22 |
-| Recommendation profile consumer | до 48 127,80 событий/с | 1 000 событий/с/CPU | 60,16 | 120,32 |
-| ClickHouse writer | до 48 127,80 событий/с | 3 000 событий/с/CPU | 20,05 | 40,10 |
-| CDC, outbox и projectors | 3 × 3 000 событий/с | 500 событий/с/CPU на поток | 22,50 | 45,00 |
-| Saga и reconciler | 285,19 заказов/с | 50 заказов/с/CPU | 7,13 | 14,26 |
-| Image worker | ограниченный фоновый пул | квота 10 CPU; проверить по байт/с и SLA очереди | 10,00 | 20,00 |
-| **Итого фоновые сервисы worker-пула** | — | — | **159,95** | **319,90** |
-| **Итого переменная нагрузка worker-пула** | — | — | **394,10** | **788,20** |
-
-Kafka Connect / Debezium не входит в worker-пул: его квота обеспечивается четырьмя выделенными серверами из §11.3. Значение `3 × 3 000 событий/с` и квота image worker являются верхними проектными границами, которые заменяются измеренными потоками всех CDC/outbox-топиков и профилем загрузки изображений.
-
-Дополнительно в каждом ЦОД резервируется `24 CPU request`, `48 CPU limit` и `64 ГиБ RAM` для Prometheus, Alertmanager, OpenTelemetry Collector, Tempo, Vault, Argo CD и системных компонентов Kubernetes. Эта квота не включает диски длительного хранения Prometheus/Tempo и control-plane; их размещение описано отдельно в §11.3. Перед закупкой квота раскладывается на requests отдельных компонентов и проверяется по cardinality метрик и объёму трасс.
-
-### 11.2. Ресурсы по ЦОД
-
-Статистические сервисы развёрнуты во всех шести ЦОД. Для расчёта используется не штатная, а максимальная доля трафика `s_i` после отказа одного другого ЦОД:
-
-$$
-CPU_{request,i}=394{,}10s_i+24, \qquad
-CPU_{limit,i}=2\cdot CPU_{request,i}, \qquad
-RAM_{guard,i}=2\cdot394{,}10s_i+64.
-$$
-
-`RAM_guard` — временная консервативная граница 2 ГиБ на CPU, а не итоговый memory request. Итоговое значение вычисляется как сумма измеренных memory requests pod с запасом на p99 heap/RSS, page cache и буферы; закупка допускается только если эта сумма не превышает `RAM_guard` и allocatable RAM таблицы ниже.
-
-| ЦОД | Штатная доля | Макс. доля при отказе | CPU requests | CPU limits | RAM guard, ГиБ |
-|---|---:|---:|---:|---:|---:|
-| Москва-1 | 25% | 31,25% | 147,16 | 294,32 | 310,31 |
-| Москва-2 | 20% | 26,67% | 129,09 | 258,18 | 274,19 |
-| Санкт-Петербург | 10% | 13,33% | 76,55 | 153,10 | 169,09 |
-| Краснодар | 20% | 26,67% | 129,09 | 258,18 | 274,19 |
-| Новосибирск | 20% | 26,67% | 129,09 | 258,18 | 274,19 |
-| Владивосток | 5% | 6,67% | 50,28 | 100,56 | 116,57 |
-
-Один worker-сервер имеет 64 физических CPU-ядра и 256 ГиБ RAM. До измерения системных расходов для ОС, kubelet и DaemonSet консервативно резервируется 30%, поэтому для pod доступно `44,8 CPU` и `179,2 ГиБ RAM`; после burn-in этот процент заменяется измеренным значением. Число узлов ниже включает резерв, необходимый для сохранения CPU-запаса после отказа одного worker.
-
-| ЦОД | Минимум по requests | Worker-серверов | CPU после отказа worker | Максимальный CPU request | Загрузка CPU | RAM после отказа worker, ГиБ |
+| Сервис | Peak RPS/операции по системе | Производительность/core | CPU base×1,3 | CPU/pod; RAM request | Pod M1/M2/СПб/Кр/Нс/Влад | CPU request total |
 |---|---:|---:|---:|---:|---:|---:|
-| Москва-1 | 4 | 6 | 224,0 | 147,16 | 65,7% | 896,0 |
-| Москва-2 | 3 | 6 | 224,0 | 129,09 | 57,6% | 896,0 |
-| Санкт-Петербург | 2 | 4 | 134,4 | 76,55 | 57,0% | 537,6 |
-| Краснодар | 3 | 6 | 224,0 | 129,09 | 57,6% | 896,0 |
-| Новосибирск | 3 | 6 | 224,0 | 129,09 | 57,6% | 896,0 |
-| Владивосток | 2 | 3 | 89,6 | 50,28 | 56,1% | 358,4 |
-| **Итого** | — | **31** | — | — | — | — |
+| Auth | 84 login +1,25 registration | 150/20 RPS | 0,8 | 1;2ГиБ | 2/2/2/2/2/2 | 12 |
+| Recommendations | 5 092 opens +10 185 scrolls; до25 463 msearch subqueries | 250 RPS incl batch | 79,4 | 4;4ГиБ | 8/7/4/7/7/3 | 144 |
+| Catalog | 6 111 | 600 RPS | 13,3 | 2;2ГиБ | 4/3/2/3/3/2 | 34 |
+| Search | 6 111 | 250 RPS | 31,8 | 4;4ГиБ | 4/4/3/4/4/2 | 84 |
+| Product | 42 778 cache-miss/service reads +856 writes | 600 op/s/core | 94,5 | 4;4ГиБ | 9/8/5/8/8/3 | 164 |
+| Cart | 1 528 reads/writes | 120 op/s/core | 16,6 | 4;4ГиБ | 3/3/2/3/3/2 | 64 |
+| Pickup points | 382 | 300 RPS | 1,7 | 1;2ГиБ | 2/2/2/2/2/2 | 12 |
+| Order/Saga API | 285 orders +до856 stock calls/s | 80 flows /300 RPC/core | 8,4 | 4;4ГиБ | 2/2/2/2/2/2 | 48 |
+| Reviews | 3 056 read +14,26 write | 400 reads/80 writes per core | 10,2 | 4;4ГиБ | 2/2/2/2/2/2 | 48 |
+| **Stateless API, без Envoy** | — | — | **254,9** | — | **36/32/24/32/32/20** | **610** |
 
-Количество worker-серверов рассчитано по CPU/RAM requests, а не по сумме limits. После отказа одного worker requests должны занимать не более 70% оставшейся allocatable CPU; память должна помещаться с учётом `RAM_guard`. Число узлов рассчитано по формуле `ceil(CPU_requests / (44,8 × 0,70)) + 1`. Перед закупкой scheduler simulation должна успешно разместить pod с фактическими indivisible requests, `topologySpreadConstraints` и anti-affinity после cordon одного worker. Worker каждого ЦОД распределяются минимум между двумя зонами отказа; конфигурация принимается только при сохранении replicas после потери любой одной зоны. При отказе ЦОД DNS/Anycast не гарантирует указанные доли автоматически: traffic engineering должен ограничить каждую площадку её максимальной долей, а сценарий проверяется failover-тестом. Если тесты CPU, RAM или размещения не проходят, число worker пересчитывается.
+Пиковая локальная нагрузка и целочисленный N+1 дают610 CPU request, а не прежние282–338. Сумма не означает одновременную реализацию всех независимых DC failure peaks.
 
-### 11.3. Серверы: количество, конфигурация, размещение и сервисы
+| Worker | Input | Performance; CPU base×1,3 | CPU/RAM pod | Pod M1/M2/СПб/Кр/Нс/Влад | CPU request fleet |
+|---|---|---:|---:|---:|---:|
+| Event Ingest | actions17 152 + impressions15 278 EPS | 1 500 msg/s/core;28,1 | 4/4ГиБ | 4/3/2/3/3/2 | 68 |
+| Profile Consumer | до32 430 updates/s | 1 000/s/core;42,2 | 4/4ГиБ | 5/4/3/4/4/2 | 88 |
+| ClickHouse Writer | ≤33 300 rows/s in batches | 3 000 rows/s/core;14,4 | 4/4ГиБ | 3/2/2/2/2/2 | 52 |
+| CDC/Debezium/Connect | 28 connectors, four workers §6.6 | 500 records/s/core, ×2 catch-up;40 allocated | 10/12ГиБ | one in M1/M2/СПб/Кр | 40 |
+| Product/review Projectors | CDC topics, keyed batches | 500 updates/s/core;12 | 3/4ГиБ | 3/3/2/3/3/2 | 48 |
+| Saga/Outbox/Archive Ack | 285 orders/s, stock outbox856/s | 50 sagas/s/core;12 | 4/4ГиБ | 2/2/2/2/2/2 | 48 |
+| Reconciler | bounded scan, до5% Saga flow | 4 cores fleet | 2/2ГиБ | 2/2/2/2/2/2 | 24 |
+| Image Worker | 34,72 average;173,6/s peak | 0,25 CPU-s/image +30%;56,5 | 4/4ГиБ | 6/5/3/5/5/2 | 104 |
+| **Фоновые workers** | — | — | — | — | **472** |
 
-Профили ниже рассчитаны публичным [конфигуратором выделенных серверов Selectel](https://selectel.ru/services/dedicated/configurator/) и его каталогом комплектующих. Конфигуратор подтвердил совместимость комплектующих и вернул цену конфигурации в месяц. Дата расчёта — **09.12.2026**; доступность и цена зависят от региона и могут измениться до заказа. Физические узлы собраны на платформах Selectel SSE-MB-201 / SSE-MB-201-S1 с корпусом SSE-CH-212. Для облачного сравнения использована платформа Yandex Cloud `standard-v4a` (AMD EPYC 9654) с производительностью vCPU 100%: все указанные CPU/RAM профили допустимы для VM. **vCPU облака не равен физическому ядру**, а облачный диск не равен локальному NVMe физического сервера. Поэтому VM-профили ниже — альтернативная модель размещения, не добавочная мощность к 240 физическим узлам. См. [комплектующие и сборка произвольного сервера Selectel](https://docs.selectel.ru/dedicated/order/order-custom-server/), [платформы Yandex Compute Cloud](https://yandex.cloud/ru/docs/compute/concepts/vm-platforms), [уровни производительности и размеры VM Yandex Cloud](https://yandex.cloud/ru/docs/compute/concepts/performance-levels) и [типы дисков Yandex Cloud](https://yandex.cloud/ru/docs/compute/concepts/disk).
+Image Worker: `200м×0,005×3=3млн images/day`; `3млн/86 400=34,72/s`. Peak принято×5=173,6/s. Допущение0,25 CPU-s на файл при decode + три производных даёт43,4 CPU, с30% —56,5; 4-CPU pods и N+1 дают104 request. При0,5s wall time — около87 одновременных обработок. При200КБ на объект, три исходных фото и 1,5× derivatives: `3млн×200КБ×1,5=900ГБ/day`, average10,4МБ/с, peak≈52МБ/с. CPU/размер — допущения, предыдущие разделы не меняются.
 
-Kubernetes control-plane размещается на трёх выделенных management VM в разных ЦОД; они не принимают прикладные pod и используют отдельную management capacity, не входящую в квоту 24 CPU на ЦОД и таблицу worker. Kubernetes etcd имеет три участника, нечётный кворум и регулярный snapshot во внешнее backup-хранилище. Эти три VM обязательно входят в `CAPEX_aux` вместе с физическими хостами management-кластера. Patroni использует отдельный DCS etcd из пяти участников в разных ЦОД; его нельзя совмещать с Kubernetes etcd. Container registry, package repository, DNS и backup/object storage также получают отдельную схему размещения и BOM до закупки; в 240 серверов ниже они не включены.
+RAM не считается как коэффициент CPU. По закону Литтла `in_flight=RPS×latency`: latency50ms лёгкий RPC,100ms catalog/search,150ms recommendations,250ms Saga. Product при42 778/s и50ms имеет≈2 139 одновременных запросов; при64КиБ на контекст это134МиБ. Остальное — heap, pools, buffers, local cache и GC.
 
-| Профиль | Узлов | CPU в конфигураторе | RAM | Диски на узел | Сетевой адаптер | Цена Selectel за узел в месяц, ₽ |
-|---|---:|---|---|---|---|---:|
-| K8s compute | 31 | 2 × Intel Xeon 6530P, 32 ядра каждый | 8 × 32 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 2 × 3 840 ГБ NVMe Enterprise | 2 × 25 GE | 273 375 |
-| PostgreSQL | 111 | 2 × Intel Xeon 6517P, 16 ядер каждый | 8 × 32 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 2 × 7 680 ГБ NVMe Enterprise | 2 × 25 GE | 281 575 |
-| Redis memory | 24 | 2 × Intel Xeon 6517P, 16 ядер каждый | 8 × 32 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 2 × 3 840 ГБ NVMe Enterprise | 2 × 25 GE | 241 375 |
-| OpenSearch index | 36 | 2 × Intel Xeon 6517P, 16 ядер каждый | 8 × 32 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 4 × 3 840 ГБ NVMe Enterprise | 2 × 25 GE | 281 575 |
-| Kafka log | 6 | 2 × Intel Xeon 6517P, 16 ядер каждый | 8 × 16 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 4 × 3 840 ГБ NVMe Enterprise | 2 × 25 GE | 230 375 |
-| ClickHouse analytics | 16 | 2 × Intel Xeon 6517P, 16 ядер каждый | 8 × 32 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise; 4 × 7 680 ГБ NVMe Enterprise | 2 × 25 GE | 361 975 |
-| CDC worker | 4 | 1 × Intel Xeon 6517P, 16 ядер | 4 × 16 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise | 2 × 10 GE | 105 550 |
-| Edge/L4 | 12 | 1 × Intel Xeon 6517P, 16 ядер | 2 × 16 ГБ DDR5 ECC Reg | 2 × 480 ГБ SATA Enterprise | 2 × 25 GE | 94 475 |
-| **Итого** | **240** | — | — | — | — | — |
+| Тип pod | RAM request / limit | Оценка |
+|---|---:|---|
+| API light | 2/3ГиБ | Go base0,35ГиБ;500–1 000 in-flight×32–64КиБ; pools/GC |
+| API heavy | 4/6ГиБ | base0,5ГиБ;1–3тыс.×64–128КиБ; DB/gRPC pools и GC |
+| Event/CH writer/projector | 4/6ГиБ | batch1–2ГиБ, retry buffers, pools |
+| Connect/Debezium | 12/16ГиБ | JVM heap≤8ГиБ, direct buffers, connector state |
+| Saga/reconciler | 4/6; reconciler2/3ГиБ | bounded retries/pools |
+| Image Worker | 4/8ГиБ | до87 decode jobs суммарно, batch bounded |
+| Envoy ingress | 4/6ГиБ | process/config, keep-alive и buffers |
+| NGINX | 8/12ГиБ | TLS connection state и buffers |
 
-**Проверка памяти перед заказом:** в двухсокетных профилях с 8 DIMM получается в среднем 4 модуля на процессор, тогда как Xeon 6517P и 6530P имеют по 8 каналов памяти на сокет ([Intel Xeon 6517P](https://www.intel.com/content/www/us/en/products/sku/242665/intel-xeon-6517p-processor-72m-cache-3-20-ghz/specifications.html), [таблица Intel Xeon 6](https://cdrdv2-public.intel.com/860027/IntelXeon6withPcores_SKUStackSummary.pdf)). Конфигуратор подтвердил совместимость, но не подтвердил оптимальное заполнение каналов. До закупки Selectel должен подтвердить схему установки модулей и пересчитать channel-balanced варианты (для 256 ГБ — 16 × 16 ГБ, если модуль и платформа доступны; для Kafka 128 ГБ — отдельный допустимый вариант). Текущие цены относятся к указанным 8 DIMM и не переносятся на изменённую сборку без повторного расчёта.
+CPU limit API —1,5× request, предохранитель, а не физическая мощность. Для ingress, если нужно, задаётся quota; отдельный 15% OS reserve включён в worker nodes.
 
-Для всех профилей калькулятор выбрал корпус **Selectel SSE-CH-212, 2U**. Для dual-socket узлов использована плата SSE-MB-201; для CDC и Edge/L4 — SSE-MB-201-S1. SATA-диски под ОС и NVMe-диски данных представлены отдельными устройствами; RAID1/RAID10, где он нужен, настраивается программно в ОС. Для Kafka четыре NVMe остаются отдельными log-дисками.
+### 11.3. Расчёт ресурсов хранилищ данных
 
-Облачные аналоги в Yandex Cloud для сравнения по вычислительным ресурсам (каждая строка — одна VM на каждый физический узел соответствующей группы; количество VM не прибавляется к физическому BOM):
+#### 11.3.1. PostgreSQL
 
-| Профиль | VM на узел | Платформа | Почему размер допустим |
-|---|---:|---|---|
-| K8s compute | 64 vCPU / 256 ГиБ | `standard-v4a`, 100% | 4 ГиБ RAM на vCPU |
-| PostgreSQL | 32 vCPU / 256 ГиБ | `standard-v4a`, 100% | 8 ГиБ RAM на vCPU |
-| Redis memory | 32 vCPU / 256 ГиБ | `standard-v4a`, 100% | 8 ГиБ RAM на vCPU |
-| OpenSearch index | 32 vCPU / 256 ГиБ | `standard-v4a`, 100% | 8 ГиБ RAM на vCPU |
-| Kafka log | 32 vCPU / 128 ГиБ | `standard-v4a`, 100% | 4 ГиБ RAM на vCPU |
-| ClickHouse analytics | 32 vCPU / 256 ГиБ | `standard-v4a`, 100% | 8 ГиБ RAM на vCPU |
-| CDC worker | 16 vCPU / 64 ГиБ | `standard-v4a`, 100% | 4 ГиБ RAM на vCPU |
-| Edge/L4 | 16 vCPU / 32 ГиБ | `standard-v4a`, 100% | 2 ГиБ RAM на vCPU |
+Сохранены16 order masters,8 product,4 review,6 carts clusters,3 reference clusters;37 masters×RF3=111 logical copies. Размещение нескольких разных shard copies на host допустимо, primary и replica одного shard не colocate ни на одном host/DC.
 
-В Yandex Cloud загрузочные и дополнительные диски выбираются отдельно: это сетевые SSD/HDD либо локальные диски на выделенных хостах. Поэтому таблица облачных аналогов подтверждает только диапазон CPU/RAM; дисковую производительность и стоимость нужно считать в калькуляторе отдельно, учитывая выбранный тип диска, его размер и ограничения IOPS.
+Orders индексы оценены по полям §5.1: `(user_id,id)`, `(user_id,idempotency_key)`, `(user_id,created_at,id)`, суммарно≈138Б индексного tuple на заказ, 8,48млрд строк→1,17ТБ. `order_items` PK `(user_id,order_id,id)`,≈42Б×25,44млрд→1,07ТБ. Всего≈2,24ТБ, а не35% базы. Это расчёт по declared fields; фактические varchar lengths и bloat неизвестны.
 
-Размещение узлов по площадкам:
+WAL fleet следует average writes: orders `57,04/s×6КБ`, items `171,12/s×128Б`, products `171,12/s×4КБ`, carts `305,56/s×600Б`, reviews `2,85/s×3КБ`; суммарно≈107ГБ логических строк/day. WAL amplification1,5 даёт≈160ГБ WAL/day; на order shard local WAL24h≈3ГБ. Архив WAL отдельно в backup S3. Temp:100 concurrent spill queries×128МиБ≈12,5ГиБ/master; MVCC/VACUUM/bloat20% data+index, один раз. Для max shard добавлен15% skew.
 
-| ЦОД | K8s compute | PostgreSQL | Redis | OpenSearch | Kafka | ClickHouse | CDC worker | Edge/L4 | Всего |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Москва-1 | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 |
-| Москва-2 | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 |
-| Санкт-Петербург | 4 | 18 | 4 | 6 | 1 | 2 | 0 | 2 | 37 |
-| Краснодар | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 |
-| Новосибирск | 6 | 18 | 4 | 6 | 1 | 3 | 1 | 2 | 41 |
-| Владивосток | 3 | 18 | 4 | 6 | 1 | 2 | 0 | 2 | 36 |
-| **Итого** | **31** | **111** | **24** | **36** | **6** | **16** | **4** | **12** | **240** |
+| Домен | Логический объём | Индексы и локальные расходы | Stored set max copy | Требуемая RAID usable capacity при U=70% | RF copies |
+|---|---:|---:|---:|---:|---:|
+| Orders+items,16 shards | 54,14/16=3,384ТБ | indexes0,140; WAL0,003; temp0,013; MVCC0,705ТБ | 4,25×1,15 skew=4,89ТБ | 4,89/0,70=6,99ТБ | 48 |
+| Products,8 masters | 1,12/8=0,140ТБ | index0,035; WAL/temp/maintenance0,035 | 0,210ТБ | 0,30ТБ | 24 |
+| Reviews,4 masters | 1,28/4=0,320ТБ | index0,080; WAL/temp/maintenance0,080 | 0,480ТБ | 0,69ТБ | 12 |
+| Carts,6 clusters | 0,206/6=0,034ТБ | index0,009; WAL/temp/maintenance0,009 | 0,052ТБ | 0,08ТБ | 18 |
+| Users | 0,404ТБ | index+WAL/temp/maintenance0,242 | 0,646ТБ | 0,93ТБ | 3 |
+| Categories | 0,00000004ТБ | overhead | 0,05ТБ minimum | 0,10ТБ minimum | 3 |
+| Pickup points | 0,000060ТБ | overhead | 0,05ТБ minimum | 0,10ТБ minimum | 3 |
 
-Для stateful-пулов назначение узлов такое: PostgreSQL — 16 master заказов, 8 товаров, 4 отзывов, 6 корзин и 3 справочных кластера; у каждого master две реплики в других ЦОД. Redis образует четыре изолированных кластера: sessions, feed, product cache и recommendation features. OpenSearch делит площадки между `products_search` и `recommendation_candidates` (по три узла каждого кластера в каждом ЦОД; роли cluster-manager и data совмещены). ClickHouse — 8 шардов × 2 реплики с размещением реплик в разных ЦОД. У Kafka RF=3, а три KRaft controller размещаются в разных ЦОД.
+С §6.5 профиль `8ТБ SSD/4ТБ usable` несовместим: estimated stored shard4,89ТБ выше заполнения70% от4ТБ (2,8ТБ). RAID1 capacity7,68ТБ даёт только5,38ТБ при70%, что ниже capacity requirement6,99ТБ. Поэтому для двух instances на host выбран RAID10:4×7,68ТБ NVMe,15,36ТБ usable,70%-предел10,75ТБ; два разных max-shard datasets занимают9,78ТБ. Сервер64 физических cores/512ГиБ; на instance32c/256ГиБ. Раздел6.5 остаётся неизменён, противоречие явно зафиксировано.
 
-Количество `28` Debezium connectors соответствует только 16 order-, 8 product- и 4 review-master; cart и справочные кластеры не входят в CDC. Для Redis четыре кластера по шесть узлов являются предварительной схемой: до закупки фиксируются число primary, replica factor, slots и способность пережить потерю ЦОД. Три KRaft-controller Kafka размещаются в трёх разных ЦОД и зонах; RF=3, `min.insync.replicas=2`, а broker capacity проверяется при потере одного broker и целого ЦОД.
+CPU из SQL load: order master до35,65 order writes +106,95 item writes/s;32 cores с запасом на vacuum/WAL/failover. Product до107 writes и268 reads/master/s при miss5%;4 cores. Reviews до764 reads/master/s×20 rows≈15,3k rows/s; при10k indexed rows/s/core нужно2 cores до запаса, выделено4. Carts≈255 operations/s,4 cores. Reference2–4 cores. Рабочий набор принят10% shard orders,20% products,10% reviews; `shared_buffers`≤25% RAM, остальное page cache, PgBouncer caps500/100/50 per large/medium/small host. `work_mem=32МиБ` ограничен100 concurrent spill slots, не умножается на max_connections.
 
-Все stateful-конфигурации принимаются только после capacity sheet с полями `logical data`, replication factor, retention, compression, usable disk ≤70%, peak read/write IOPS, CPU/RAM, ingress/egress и нагрузка после отказа узла/ЦОД. Для PostgreSQL отдельно считаются WAL и backup window, для OpenSearch — размер обоих поколений индекса и heap/page cache, для Kafka — partitions/retention/replication traffic, для ClickHouse — ingest, compression и merge headroom. Указанные 111 PostgreSQL, 24 Redis, 36 OpenSearch, 6 Kafka и 16 ClickHouse — бюджетная верхняя конфигурация, а не подтверждённый результат sizing. На каждом кластере резервируется failover headroom так, чтобы после вывода одного узла CPU, RAM, disk, IOPS и сеть оставались ниже 70%; иначе число узлов увеличивается до закупки.
+Для IOPS при cache miss20% и до4 физических8КиБ страниц на запрос order получается меньше500 random reads/s/master; write rate до143 rows/s и WAL/index amplification×3 — менее500 writes/s. С30% запасом нужен ориентир5k random read/2k write IOPS per large instance, не100k/50k. SATA хватает малым доменам, NVMe — medium/large по latency и случайному IO. PG-L drives enterprise TLC PLP, endurance≥1 DWPD/5y. Сетевой WAL average≈160ГБ/day fleet, RF3 отправляет копии в два удалённых DC; sync standby нужен для RPO0.
 
-Конфигурации Redis, OpenSearch, Kafka, ClickHouse и Edge/L4 являются предварительными: перед закупкой их нужно подтвердить capacity sheet, замерами размера индексов и записей, дисковых IOPS, приемлемой загрузки CPU, TLS/CPS-тестом Edge/L4 и тестом отказа одного ЦОД. Особенно велик запас дисков ClickHouse: 16 узлов × 4 × 7,68 ТБ NVMe дают 491,52 ТБ raw, или до 245,76 ТБ полезной ёмкости одной копии при двух репликах (около 172 ТБ при лимите заполнения 70%). Это на порядки выше известных в README 2,43 ТБ сырых пользовательских событий за 30 дней и примерно 0,69 ТБ движений остатков за год. До оценки срока хранения и бенчмарка этот профиль нельзя считать оптимизированным по стоимости. У OpenSearch также 138 ТБ usable на кластер из 18 узлов с RAID10; исходный каталог оценивается в 0,8 ТБ, а объём индекса рекомендаций пока неизвестен, поэтому закупочный размер дисков не подтверждён.
+| PG профиль | Копии/физические hosts | CPU/RAM per host | Disks | RAID usable/70% limit | Размещение |
+|---|---:|---|---|---|---|
+| PG-L orders | 48/24 | 1 socket64c/512ГиБ | 4×7,68ТБ NVMe | RAID10 15,36/10,75ТБ | два разных order shard copies/host |
+| PG-M products/reviews/carts | 54/18 | 1 socket32c/256ГиБ | 2×3,84ТБ NVMe | RAID1 3,84/2,69ТБ | три разных instances/host,4CPU/≤64ГиБ each |
+| PG-S references | 9/3 | 1 socket8c/64ГиБ | 2×1,92ТБ SATA SSD | RAID1 1,92/1,34ТБ | users/categories/pickup |
 
-### 11.4. Стоимость аренды и закупки
+Итого45 PG servers. PG-L raw737,28ТБ NVMe/368,64 usable; PG-M raw138,24/69,12 usable; PG-S raw11,52ТБ SATA/5,76 usable. На PG-M worst case три review copies по0,48ТБ=1,44ТБ stored, ниже2,69ТБ limit.
 
-Для основного сценария выбрано **собственное оборудование в colocation**: серверы покупаются, а стойки, электропитание и каналы арендуются у оператора ЦОД. Отдельно ниже приведён реальный месячный ориентир аренды выделенных серверов по калькулятору Selectel для тех же профилей. Это альтернативный OPEX-сценарий, не сумма CAPEX и не оферта на размещение узлов во всех шести проектных ЦОД.
+#### 11.3.2. Redis
 
-#### Аренда выделенных серверов: расчёт Selectel
+Четыре изолированных Redis Cluster сохраняются. Sizing primaries: `max(3, ceil(dataset/maxmemory_per_primary), ceil(peak_QPS/performance_per_primary))`; replica count равен primary count. RF2; primary и replica размещены в разных DC. Это сохраняет hash slots, но Redis Cluster не гарантирует доступность при потере большинства DC.
 
-Калькулятор Selectel вернул ежемесячную цену для каждого профиля. Итог по каждой строке — `количество × цена одного узла`. Стоимость указана с НДС по [публичному прайсингу Selectel](https://selectel.ru/prices/) и его [калькулятору](https://selectel.ru/prices/calculator/); в неё входят выбранные CPU, RAM, диски, плата, корпус и сетевые карты.
+| Cluster | Dataset одной копии, overhead/fragmentation | TTL/persistence | Primary sizing и QPS | Узлы |
+|---|---|---|---|---|
+| sessions | 44м×512Б values +160Б key/dict +25% fragmentation≈35,2ГБ | TTL §5, AOF everysec; rewrite COW×2 | 4 primaries≈8,2ГиБ each, COW≈16,4ГиБ; reads2 209+writes84/s | 4+4×32ГиБ |
+| feed | 9,17м×3 584Б=32,85ГБ, §5.3 | TTL30мин, no persistence | 3 primaries≈10,95ГБ each; block writes5 093/s | 3+3×32ГиБ |
+| product cache | 5м×5КБ×1,5 overhead=37,5ГБ | TTL5мин, rebuild PG; no large disk | 3 primaries;69 056 peak lookups/s≈23k/shard; assumed25k GET/s/core | 3+3×64ГиБ host,32ГиБ process quota |
+| recommendation_features | 67,3м×256Б + keys/structs +25% fragmentation≈29,6ГБ | AOF everysec + daily RDB; COW×2 | 3 primaries≈9,9ГБ each; peak32 430 updates/s≈10 810/shard; assumed10k pipelined HSET/s/core | 3+3×64ГиБ |
 
-| Профиль | Узлов | Цена одного узла, ₽/мес | Всего, ₽/мес |
+Product hot set сценарии без утверждения про hit rate95%: 1% каталога2м×5КБ×1,5=15ГБ;2,5%=5м=37,5ГБ;10%=20м=150ГБ. Сценарий10% потребует4 primaries по64ГиБ либо большего shard count. 95% hit не следует из размера hot set, нужен popularity distribution. RDB/AOF rewrite заложен только persisted clusters; неперсистентные caches не получают крупные NVMe.
+
+Логических Redis nodes26 (sessions8, feed6, product6, features6), физических20: sessions8; шесть hosts содержат по одному feed и product instance; features6. Shared cache host RAM64ГиБ, combined maxmemory44ГиБ. Persistent nodes —2×480ГБ SATA RAID1; кэшам только boot mirror. Primaries распределяются минимум по трём DC, replicas — в других DC; после отказа одного DC остаются hash slots и большинство primary voters.
+
+#### 11.3.3. OpenSearch
+
+Сохранены независимые `products_search` и `recommendation_candidates` в каждом DC, RF2 и три data nodes на cluster/DC. В одном физическом host можно совместить по одному node разных clusters, но не два node одного cluster. Размеры документа — десятичные:1,5КиБ=1 536Б,2,5КиБ=2 560Б. Коэффициенты inverted index/doc values/stored fields — scenario assumptions.
+
+| Индекс | Primary generation | RF2×2 generations×1,3 merge | Capacity/DC | Primary shards |
+|---|---:|---:|---:|---|
+| products_search | 200м×1,5КиБ×1,7=0,52ТБ; conservative200м×2,5КиБ×2,2=1,13ТБ | ×5,2 | 2,70–5,88ТБ | 24×22–47ГБ |
+| recommendation_candidates | 200м×0,35КиБ×1,6=0,115ТБ; conservative0,8КиБ×2=0,328ТБ | ×5,2 | 0,60–1,71ТБ | 12×10–28ГБ |
+
+Search6 111 RPS/DC peak share M1=1 910. Recommendation первый block25 463 subqueries/s fleet; максимальная prefetch50 926/s fleet; M1 получает7 957/15 914/s по31,25%. Подзапрос не равен external request или shard op. При assumption5 000 простых подзапросов/s/node, три узла дают15k; максимальный M1 prefetch превышает на6%, поэтому concurrency ограничивается, bulk reindex не конкурирует с peak. Этот сценарий не покрыт без подтверждённой capacity/temporary expansion. На host24 physical cores/192ГиБ, два JVM heap по12ГиБ (каждый ниже32ГиБ), остальное filesystem cache. CPU sizing основан на500 complex shard searches/s/core и30% margin; не benchmark. 2×7,68ТБ NVMe RAID1:7,68ТБ usable,5,38ТБ at70%. Два cluster datasets max5,88+1,71=7,59ТБ/DC/3=2,53ТБ per host; merge space уже в этой цифре. Fleet18 hosts.
+
+#### 11.3.4. Kafka
+
+§5.4 logical minimum273,24ГБ/72ч; ×2 uncertainty/ack/compensation=546,48ГБ. RF3 and segment/index overhead10%: `546,48×3×1,1=1,80ТБ stored`; fill70% gives2,58ТБ disk capacity fleet. Peak record mix300Б assumed: `(17 152+15 278+≈2 300)×300≈10,4МБ/с` producer; remote RF replication up to20,8МБ/с, recovery limit41,6МБ/с. Consumer group count remains architecture-driven; each additional group increases broker read IO but not retention.
+
+Сохранены шесть brokers, RF3, min ISR2,48 partitions/topic. Broker profile12 physical cores/64ГиБ; 4c/16ГиБ reserved KRaft on three brokers, heap6ГиБ, remaining RAM page cache. 1×1,92ТБ enterprise SATA SSD JBOD/broker (RF3 protects broker data; no local mirror). Fleet raw11,52ТБ. After broker loss five disks allow5×1,92×70%=6,72ТБ, above1,80ТБ. Sustained SATA write≥300МБ/с exceeds 41,6МБ/с recovery. Previous4 NVMe/broker and46,08ТБ were not supported by retained bytes. Four Connect pods10CPU/12ГиБ in K8s already counted above; Debezium28 connectors, offsets and slots preserved.
+
+#### 11.3.5. ClickHouse
+
+Сохранены8 shards×2 replicas=16 nodes. §5.4 packet mix: impressions `1 018,52×320Б +2 037,04×192Б≈62,1ГБ/day`; actions `3 430,37×64Б=18,97ГБ/day`; stock `171,12×256Б=3,78ГБ/day`; review events≈0,06ГБ/day. За30д: raw2,55ТБ. Compression3:1 — conservative explicit assumption.
+
+| Таблица | Raw за retention | Compression | Сжатая копия |
 |---|---:|---:|---:|
-| K8s compute | 31 | 273 375 | 8 474 625 |
-| PostgreSQL | 111 | 281 575 | 31 254 825 |
-| Redis memory | 24 | 241 375 | 5 793 000 |
-| OpenSearch index | 36 | 281 575 | 10 136 700 |
-| Kafka log | 6 | 230 375 | 1 382 250 |
-| ClickHouse analytics | 16 | 361 975 | 5 791 600 |
-| CDC worker | 4 | 105 550 | 422 200 |
-| Edge/L4 | 12 | 94 475 | 1 133 700 |
-| **Итого, аренда профилей на 240 узлов** | **240** | — | **64 388 900** |
+| feed_impression_batches | 1,86ТБ | 3:1 | 0,62ТБ |
+| user_product_events | 0,57ТБ | 3:1 | 0,19ТБ |
+| stock_movements_history | 0,113ТБ | 3:1 | 0,038ТБ |
+| review-created | 0,002ТБ | 3:1 | 0,001ТБ |
+| **Итого таблицы** | **2,55ТБ** | — | **0,85ТБ** |
 
-При неизменной цене это **772 666 800 ₽ в год**. Эта оценка не включает межЦОДовые каналы, стойки, cross-connect, отдельный management-кластер и услуги, не включённые в конфигурацию. Актуальная сумма зависит от выбранного региона, срока резервирования и доступности комплектующих; Selectel указывает, что конфигуратор проверяет совместимость и рассчитывает цену, а итог нужно фиксировать при выборе региона и оформлении.
+Index metadata5%=0,043ТБ; materialized view budget20%=0,17ТБ (сами MV в архитектуре не перечислены); merge temp=1×active compressed data=1,06ТБ, отдельно от retained table bytes. Stored=`(0,85+0,043+0,17+1,06)×RF2=4,25ТБ`; usable disk need with RF already applied and70% fill is4,25/0,70=6,07ТБ fleet; +15% shard skew≈6,98ТБ. Node requirement≈0,44ТБ; selected2×960ГБ NVMe RAID1=0,96ТБ usable/node,0,672ТБ at70%. Fleet raw30,72ТБ, usable15,36ТБ; corrected previous2×1,92 config was raw61,44/usable30,72ТБ. Node8c/64ГиБ,16ГиБ query/merge budget; batches10–50k rows. Average inserts <1МБ/s/node, peak×5 <5МБ/s. NVMe chosen for merges/read latency, not a fictional500МБ/s demand.
 
-#### Закупка собственного оборудования: предварительный CAPEX
+#### 11.3.6. S3
 
-Ниже сохранён отдельный CAPEX-ориентир для выбранной модели colocation. Это бюджетная оценка с НДС, не цена покупки из калькулятора Selectel: конфигуратор считает аренду, а не продажу оборудования. Цены не имеют подтверждающего закупочного BOM. Перед утверждением бюджета нужно получить предложения поставщиков по указанным спецификациям, зафиксировать производителя, артикулы, ресурс NVMe (DWPD/TBW), гарантию и дату цены. Для облачной альтернативы Yandex Cloud отдельно считается Compute, диски и сеть в калькуляторе; её нельзя напрямую сравнивать с CAPEX физического оборудования без срока аренды и сетевых расходов.
+Схема §5.7/§9 сохраняется: object storage, versioning, три копии изображений в разных DC, отдельный backup bucket; erasure coding не вводится.120ТБ originals +additional derivatives assumed1,5×=180ТБ, metadata/version allowance10%=30ТБ, growth10%=33ТБ: working logical volume363ТБ. Сценарий обновления изображений добавляет до900ГБ/day derivative writes; 30d versions могут добавить27ТБ, принято working390ТБ с versions. Размеры форматов/образов остаются допущением.
 
-| Группа | Кол-во | Оценка одного узла, млн ₽ | Стоимость, млн ₽ |
+Backup volume пересчитан по §6.10 и35д: PG five weekly fulls `(57,14+2,24)/2 compression×5≈148,5ТБ`; differential changed data≈139ГБ/day and weekly cumulative pattern sums≈9,7ТБ/35d; WAL≈160ГБ/day×35≈5,6ТБ; PG≈164ТБ. CH daily snapshots/replay≈1,1ТБ; OpenSearch conservative per-DC active index `(1,13+0,328)×6=8,75ТБ` +35×5% changed segments≈15,3ТБ; Redis feature RDB≈0,6ТБ; etcd/config≈0,1ТБ; image backup≈363ТБ. Total≈545ТБ logical. This is sizing model, compression and change rate not supplied by project; cadence remains source policy.
+
+Итого logical storage≈390+545=935ТБ. Если copies in three DC are separately billed buckets, billable volume≈2,784,000ГБ; если provider tariff includes internal RF, billable only928,000ГБ. При STANDARD2,376₽/ГБ·мес provider defines1ГБ=2^30Б:935ТБ≈870 784 тарифных ГБ, поэтому три оплачиваемые copies стоят≈6,21м₽/мес, одна≈2,07м₽. Для контроля в десятичной системе `882 500×2,376=2 096 820₽/мес` — арифметически верно, но billing byte unit надо сверять с договором. User control case `882 500×2,376=2 096 820₽/мес` is correct for363ТБ work+519,5ТБ backup with no extra paid copies. Provider internal free space is not billed content and is not multiplied by RF.
+
+S3 GET: §5.7 average103 583/s before CDN; hit80% gives origin20 717/s avg,103 583/s peak; hit90% gives10 358/s avg,51 792/s peak. Image Worker uploads average34,72 images/s, peak173,6/s. Origin bandwidth follows CDN:165,73Гбит/с at80%,82,87 at90%. Provider must commit these QPS/throughput. At0,46₽/10 000 GET, requests cost≈1,24–2,47м₽/month. Separate S3 egress depends on CDN integration, shown below.
+
+### 11.4. Расчёт инфраструктурных компонентов
+
+#### Балансировщики
+
+Path remains L4 TCP Proxy→NGINX→Envoy. User supplied max shares and RPS after other-DC loss are used. One client TLS session creates two TCP opens at L4. Active state assumes60s average session and16КиБ/socket: `Conn_L4=2×CPS×60×16КиБ`, explicit sizing assumption.
+
+| DC | Peak RPS | CPS q20/q1 | L4 TCP opens/s q20/q1 | Envoy network Gbit/s | L4/NGINX B q20/q1 Gbit/s |
+|---|---:|---:|---:|---:|---:|
+| M1 | 15 039,94 | 752/15 040 | 1 504/30 080 | 2,242 | 2,260/2,611 |
+| M2 | 12 834,08 | 642/12 834 | 1 284/25 668 | 1,913 | 1,929/2,244 |
+| СПб | 6 417,04 | 321/6 417 | 642/12 834 | 0,957 | 0,965/1,123 |
+| Краснодар | 12 834,08 | 642/12 834 | 1 284/25 668 | 1,913 | 1,929/2,244 |
+| Новосибирск | 12 834,08 | 642/12 834 | 1 284/25 668 | 1,913 | 1,929/2,244 |
+| Владивосток | 3 208,52 | 161/3 209 | 322/6 418 | 0,479 | 0,482/0,557 |
+
+Formula per §4: `A=RPS×1КиБ×8`, `S=6,78×share`, `H=CPS×3КиБ×8`, `B=A+S+H`; accounts for two TCP legs. M1 q1 has≈1,805m TCP states and29ГБ state RAM; q20≈90k/1,4ГБ. `PPS≈2×B×10^9/(1 460×8)` gives≈0,45Mpps q1 M1. L4 node:8 cores/64ГиБ,2×10GbE; assume10k TCP opens/s/core,1Mpps,2M states,7Gbps usable NIC. M1 needs30 080/7 000=4,3 effective cores,≤0,45Mpps,2,61Gbps,29ГБ; one node/zone suffices. Thus12 physical L4 nodes come from a tested capacity envelope, not DC count alone.
+
+NGINX external 2017 benchmark §4 (3 399 HTTPS CPS/8 cores) is TLS-only orientation; `C_TLS=2 379 CPS`. HTTP model uses conservative1 200RPS/core and30% margin: 8-core pod capacity≈7 385RPS. Nodes per zone are max(TLS, HTTP, network/7Gbps). q20 NGINX per zone:3/2/1/2/2/1, total22 with2N. q1 TLS controls:7/6/3/6/6/2 per zone, total60; this reproduces the user control table. q1 is stress, not normal BOM.
+
+Envoy uses one model:1 200RPS/core,30% reserve,4 CPU/pod→3 692RPS/pod. `ceil(peak/3 692)` per zone gives5/4/2/4/4/1 pods, total40 with2N. This differs from control assumption5 000RPS/instance (which yields32); CPU model from §11.2 is authoritative and consistent across sections.
+
+| Component | q20 normal logical instances after2N | q1 stress logical instances after2N | Physical placement |
+|---|---:|---:|---|
+| L4 | 12 | 12 | dedicated, one full-capacity server per zone/DC |
+| NGINX | 22 | 60 | 12 combined L7 zone hosts, sized q20 |
+| Envoy | 40 | 40 | same L7 pool, not Kubernetes and not per-pod physical host |
+
+Per-zone q20 combined CPU NGINX+Envoy:44/32/16/32/32/12 cores (M1/M2/СПб/Кр/Нс/Влад). Hosts: M1 64c/128ГиБ; M2/Kras/Nov48c/128ГиБ each, SPb24c/96ГиБ, Vlad16c/64ГиБ; two zone hosts/DC,12 total. q1 combined CPU would be76/64/32/64/64/20 cores per zone; current BOM does not claim q1 capacity. L7 and L4 failure domains stay independent. Envoy is excluded from Kubernetes CPU/RAM.
+
+#### CDN
+
+CDN remains managed service, not own servers/cache RAM. Peak828,66Гбит/с; average165,73Гбит/с; 30-day egress≈53,7млн GB. Seven PoPs equally split would be118,4Гбит/с peak each, but Anycast/popularity do not ensure equal distribution. Provider must guarantee global peak and PoP failover headroom. Hot object set for1%/2,5%/10% of200м catalog, three200КБ images×1,5 derivatives:1,8/4,5/18ТБ before version/meta per PoP. Hit80/90 origin traffic165,73/82,87Гбит/с. User traffic is not repeated as inter-DC traffic. Public tariff does not confirm required PoP geography or reserved capacity; this remains provider procurement risk.
+
+#### Backup, RPO/RTO
+
+Сохраняются weekly full/daily differential/continuous WAL/35-day PITR for PG, daily CH backup + Kafka replay, OpenSearch snapshots, Redis feature daily RDB/AOF, etcd snapshots. RF не backup. Full PG57,14ТБ at1ГБ/с takes ≥15,9ч plus index restore/replay; this is full-cluster restore, not failover. RPO0 for confirmed orders derives from synchronous remote quorum in §§6.10/9 under one-DC failure and available quorum. RTO≤15min describes promotion/traffic switch to live standby, not restoration of a lost node/shard/entire cluster. WAL archive separate from local WAL. Sync remote write adds WAN RTT.
+
+| Backup | Модельный объём | Transfer/restore |
+|---|---:|---|
+| PostgreSQL | ≈158ТБ (weekly fulls, daily differentials,35d WAL) | full28,6ТБ/week; 24h window≈2,65Гбит/с |
+| ClickHouse | ≈1,1ТБ | daily; Kafka replay as declared |
+| OpenSearch | ≈15,3ТБ | snapshots; PostgreSQL is source for rebuild |
+| Redis | ≈0,6ТБ | features daily RDB; session replica; feed/cache rebuild |
+| Image backup | ≈363ТБ | separate bucket/versioned objects |
+| etcd/config | ≈0,1ТБ | schedule per existing control plane policy |
+| **Total** | **≈545ТБ logical** | managed backup storage; provider RF billing separate |
+
+Full shard transfer at1ГБ/с needs ≥2,1h for7,68ТБ before WAL replay. Project’s15min RTO does not apply to full restore. Full backup itself requires2,65Гбит/с in24h; recovery of full database at1ГБ/с requires8Гбит/с. No claim is made for combined restore+normal traffic over a single 10G route.
+
+#### Служебная инфраструктура
+
+Kubernetes CP/etcd and Patroni DCS use five management hosts; Vault is scheduled on K8s workers; three CP voters in three DC and five Patroni voters across five distinct DCs. Kafka KRaft co-located on brokers (4c/16ГиБ reserved on three); ClickHouse Keeper on three CH nodes (2c/8ГиБ each). These are not new server counts.
+
+| Сервис | Количество и ресурсы | Storage / расчёт |
+|---|---|---|
+| Kubernetes CP + etcd | 3×4CPU/16ГиБ on management hosts | 3×240ГБ SATA mirror |
+| Patroni DCS | 5×2CPU/8ГиБ on same five hosts | 5×240ГБ SATA; independent voter processes |
+| KRaft / Keeper | 3×4CPU/16ГиБ /3×2CPU/8ГиБ co-located | already subtracted from broker/CH capacity |
+| Prometheus | 2 replicas/DC, scrape15s, retention30d | 20k series/DC×4/min×120Б=13,8ГБ/day raw/DC;30d=414ГБ raw,3:1≈138ГБ/replica;240ГБ SATA per replica; fleet48CPU/192ГиБ |
+| Grafana/Alertmanager | 2 Grafana +3 Alertmanager replicas/DC | 3,5CPU/7ГиБ/DC; config20ГБ/DC |
+| OTel Collector/Tempo | 3 collectors/DC; Tempo2 replicas/DC | `9 625,56×0,1%×10×1 000Б×86 400=8,32ГБ/day`;30d/4=62,4ГБ. 5% sample=415,8ГБ/day. 6CPU/12ГиБ collectors/DC; Tempo4CPU/12ГиБ/DC; blocks in S3 |
+| Logging | 1% average API requests×1КБ,30d | `9 625,56×1%×1 000×86 400×30=249,49ГБ raw`; +25% sys/background=312ГБ;3:1≈104ГБ managed storage |
+| Vault | 3 replicas in K8s worker pool | 2CPU/8ГиБ each; 6CPU/24ГиБ included in K8s requests |
+| Argo CD/Registry | 3 K8s replicas | 6CPU/24ГиБ; registry1ТБ SSD,90d retention assumption |
+| DNS/Service Discovery | replicas in six DC | 2CPU/4ГиБ/DC,20ГБ config/DC |
+
+Metrics cardinality20k/DC, extra system logs25%, registry retention90d — assumptions. Trace errors/internal spans get an additional25% S3 storage allowance, not a multiplication of base span rate into terabytes. Service requests are in K8s budget except CP, DCS and the co-located KRaft/Keeper roles.
+
+### 11.5. Резервирование и распределение по ЦОД
+
+API+workers before platform requests per DC: CPU217/191/138/191/191/114; RAM224/198/144/198/198/120ГиБ. Add Connect10CPU/12ГиБ in M1/M2/SPb/Kras; platform monitoring/logging/DNS25,5CPU/75ГиБ per DC; Vault and Argo/Registry add4CPU/16ГиБ in M1/M2/SPb. Final local requests: CPU256,5/230,5/177,5/226,5/216,5/139,5; RAM327/301/247/285/273/195ГиБ. Worker profile64c/256ГиБ, OS/kubelet/DaemonSet reserve15% leaves54,4CPU/217,6ГиБ allocatable; CPU planning at70%=38,08CPU/node; RAM request cap90% allocatable=195,8ГиБ. `N=ceil(max(CPU/38,08,RAM/195,8))+1`.
+
+| DC | CPU requests | RAM requests | Allocatable CPU/RAM per worker | Worker CPU-bound | Worker RAM-bound | Worker with N+1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Москва-1 | 256,5 | 327ГиБ | 54,4 /217,6ГиБ | 7 | 2 | 8 |
+| Москва-2 | 230,5 | 301ГиБ | 54,4 /217,6ГиБ | 6 | 2 | 7 |
+| Санкт-Петербург | 177,5 | 247ГиБ | 54,4 /217,6ГиБ | 5 | 2 | 6 |
+| Краснодар | 226,5 | 285ГиБ | 54,4 /217,6ГиБ | 6 | 2 | 7 |
+| Новосибирск | 216,5 | 273ГиБ | 54,4 /217,6ГиБ | 6 | 2 | 7 |
+| Владивосток | 139,5 | 195ГиБ | 54,4 /217,6ГиБ | 4 | 1 | 5 |
+| **Итого** | **1 247** | **1 628ГиБ** | — | **34** | **11** | **40** |
+
+Installed41 workers=2 624 physical cores,10 496ГиБ RAM,2×960ГБ SATA RAID1/node. После одного worker loss оставшиеся capacity cover local requests. Pod anti-affinity/topology spread and indivisible requests fit this profile. 30% CPU margin addresses model variability; OS reserve, N+1 and CPU margin are separate.
+
+Failure cases: pod loss — local extra pod; worker loss — table N+1; other-DC loss — local max share used in pod/ingress sizing, not combined with another failure. Whole-zone loss leaves ingress capacity via2N, but API requirements are only N+1. §9 explicitly warns API N+1 does not guarantee full peak after zone failure. Thus API replicas survive and site continues with reduced capacity, but full-peak throughput after zone loss is not guaranteed by fixed requirements; adding 2N API would change the defined redundancy level and is not silently included. Stateful placement uses shards and replicas, not API share weights.
+
+#### Карта размещения физических узлов
+
+Counts below are physical hosts. Shard-copy allocation: PG primaries and replicas in different DC; PG-L hosts two copies of distinct shard IDs, PG-M three instances of distinct cluster/shards. Redis replicas differ by DC. Kafka RF3 brokers map each partition across three different DC. ClickHouse replica pairs are separated by DC; 8×2 nodes distributed3/3/3/3/2/2. OpenSearch's two cluster nodes/host are different clusters; same-cluster replicas use different hosts. Management voters span failure domains.
+
+| Профиль | M1 | M2 | СПб | Краснодар | Новосибирск | Владивосток | Всего |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| K8s worker | 8 | 8 | 6 | 7 | 7 | 5 | 41 |
+| Management | 1 | 1 | 1 | 1 | 1 | 0 | 5 |
+| PG-L | 4 | 4 | 4 | 4 | 4 | 4 | 24 |
+| PG-M | 3 | 3 | 3 | 3 | 3 | 3 | 18 |
+| PG-S | 1 | 0 | 1 | 0 | 0 | 1 | 3 |
+| Redis sessions | 2 | 2 | 1 | 1 | 1 | 1 | 8 |
+| Redis feed+product | 1 | 1 | 1 | 1 | 1 | 1 | 6 |
+| Redis features | 1 | 1 | 1 | 1 | 1 | 1 | 6 |
+| OpenSearch | 3 | 3 | 3 | 3 | 3 | 3 | 18 |
+| Kafka | 1 | 1 | 1 | 1 | 1 | 1 | 6 |
+| ClickHouse | 3 | 3 | 3 | 3 | 2 | 2 | 16 |
+| L4 | 2 | 2 | 2 | 2 | 2 | 2 | 12 |
+| Ingress L7 | 2 | 2 | 2 | 2 | 2 | 2 | 12 |
+| **Итого** | **32** | **31** | **29** | **29** | **28** | **26** | **175** |
+
+Для региональных PostgreSQL carts и Redis slots таблица задаёт capacity host pools, а не фиксирует владельца каждого shard; точный shard map распределяется по этим DC constraints без изменения shard count. Утрата одной площадки оставляет доступные копии при соблюдении указанного placement; это не доказывает синхронную quorum latency по любому сетевому пути.
+
+### 11.6. Подбор физического оборудования
+
+Профили выбраны после расчётов. CPU — physical cores, не vCPU; RAM ECC с DIMM по каналам. RAID usable отделён от raw. Kafka JBOD защищён RF3, это не локальный disk mirror. Power — расчётное среднее профиля с запасом, не паспортный TDP. Цена — budget assumption без коммерческой оферты.
+
+| Профиль | Назначение | Servers | CPU/server | RAM/server | Drives/server; raw | RAID; usable | Network | Проверка достаточности |
+|---|---|---:|---:|---:|---|---|---|---|
+| K8s-W | APIs/workers/platform | 40 | 1×64c | 256ГиБ | 2×960ГБ SATA;1,92ТБ | RAID1;0,96ТБ | 2×25GbE | per DC requests252,5CPU/311ГиБ max; N+1 покрывает |
+| MGMT | CP/DCS | 5 | 1×8c | 32ГиБ | 2×960ГБ SATA;1,92ТБ | RAID1;0,96ТБ | 2×10GbE | 3 CP and5 Patroni voters co-located |
+| PG-L | orders | 24 | 1×64c | 512ГиБ | 4×7,68ТБ NVMe;30,72ТБ | RAID10;15,36ТБ | 2×25GbE | 2×4,89ТБ datasets;70%-cap10,75ТБ |
+| PG-M | product/review/cart | 18 | 1×32c | 256ГиБ | 2×3,84ТБ NVMe;7,68ТБ | RAID1;3,84ТБ | 2×25GbE | 3 copies worst1,44ТБ;70%-cap2,69ТБ |
+| PG-S | references | 3 | 1×8c | 64ГиБ | 2×1,92ТБ SATA;3,84ТБ | RAID1;1,92ТБ | 2×10GbE | aggregate data≤1,05ТБ;70%-cap1,34ТБ |
+| Redis-S | sessions | 8 | 1×8c | 32ГиБ | 2×480ГБ SATA;0,96ТБ | RAID1;0,48ТБ | 2×10GbE | 4+4; COW≤16,6ГиБ/node |
+| Redis-M | feed+product | 6 | 1×8c | 64ГиБ | 2×240ГБ SATA boot;0,48ТБ | RAID1;0,24ТБ | 2×10GbE | independent instances, combined maxmemory44ГиБ |
+| Redis-F | features | 6 | 1×8c | 64ГиБ | 2×480ГБ SATA;0,96ТБ | RAID1;0,48ТБ | 2×10GbE | 3+3, persistence headroom |
+| OS-L | 2 cluster nodes/host | 18 | 1×24c | 192ГиБ | 2×7,68ТБ NVMe;15,36ТБ | RAID1;7,68ТБ | 2×25GbE | conservative2,53ТБ/host<70%-cap5,38ТБ |
+| Kafka | broker | 6 | 1×12c | 64ГиБ | 1×1,92ТБ SATA;1,92ТБ | JBOD | 2×25GbE | recovery41,6МБ/s<300МБ/s sustained |
+| ClickHouse | 8×2 | 16 | 1×8c | 64ГиБ | 2×960ГБ NVMe;1,92ТБ | RAID1;0,96ТБ | 2×25GbE | 0,44ТБ capacity/node<0,672ТБ |
+| L4 | TCP proxy | 12 | 1×8c | 64ГиБ | 2×480ГБ SATA;0,96ТБ | RAID1;0,48ТБ | 2×10GbE | q1 M1 needs4,3 effective cores,29ГБ,2,61Gbps |
+| L7 pool | NGINX+Envoy | 12 | 16/24/48/64c by site | 64/96/128ГиБ | 2×480ГБ SATA;0,96ТБ | RAID1;0,48ТБ | 2×25GbE | q20 zone budget12–44 cores |
+
+Цены на server profiles: K8s-W1,2–1,8м₽; MGMT0,6–0,9; PG-L2,8–4,0; PG-M1,2–1,8; PG-S0,6–0,9; Redis0,55–0,85; OS-L1,2–1,8; Kafka0,7–1,1; CH0,65–1,0; L4 0,6–0,9м₽/host. L7 weighted fleet16,5–24,3м₽. Это бюджетные, не подтверждённые конфигуратором оценки конкретных SKU.
+
+### 11.7. МежЦОДовая сеть
+
+Матрица — модельный aggregate traffic, не telemetry. CDN user egress исключён. Replication counts только remote copies; recovery lanes scheduled/QoS.
+
+| Поток | Average | Peak | Recovery | Capacity estimate |
+|---|---:|---:|---:|---:|
+| Remote RPC→PostgreSQL | 0,1–0,2Гбит/с (допущение:10% API response traffic) | до0,68 | до1,4 retry | 2Гбит/с |
+| PostgreSQL WAL RF3 | ≈0,030Гбит/с average WAL including two remote copies | до0,2 | 2×catch-up; backup2,65Gbps/24h | 3Гбит/с |
+| Kafka RF3 | ≈0,08 | ≈0,17 | 0,34 | 0,5Гбит/с |
+| ClickHouse RF2 | <0,01 | ≈0,05 | <0,25 rebuild | 0,3Гбит/с |
+| Redis RF2 | ≈0,02 | ≈0,15 | ≤0,3 resync | 0,5Гбит/с |
+| OpenSearch index distribution | <0,01 | ≤0,2 | 1,13ТБ generation scheduled/site | 2Гбит/с scheduled |
+| S3 object replica | ≈0,17 (1,8ТБ/day×2 remote copies) | ≈0,85 | initial390ТБ/30d≈1,2 | 2Гбит/с |
+| Backup | ≈0,38 weekly full averaged | 2,65 | restore DB at1ГБ/s=8Gbps | 10Гбит/с scheduled |
+| **Aggregate envelope** | **≈0,7** | **<2,5** | **до14 при restore/backup overlap** | **25Gbps surviving circuit** |
+
+Сохраняется network graph M1–M2, Москва–СПб/Краснодар/Новосибирск, Новосибирск–Владивосток. В bandwidth model2×25Gbps достаточно по суммарному traffic envelope, оставляя один25G circuit после отказа второго. Старые2×100G избыточны по bytes/sec. Две линии в одном коридоре не защищают от SRLG; потеря Novosibirsk–Vladivostok изолирует Владивосток, поскольку альтернативный независимый путь в §§1–10 не задан. Это ограничение топологии, которое не устраняется увеличением bandwidth.
+
+Аренда: прошлый ориентир10,30м₽/month был для2×100G, не quote. Стоимость2×25G: `C_25G=Σ(route×km×tariff_RUB/Gbps-km + ports/cross-connect)`; provider tariff absent, не предполагается линейная экономия. Собственная ВОЛС сравнение сохраняет прежнюю оценку≥23,78млрд₽ CAPEX +≈59,45м₽/month maintenance, не суммируется с арендой. Отдельная независимая трасса до Владивостока не оценена.
+
+### 11.8. Стоимость инфраструктуры
+
+Цены на10.12.2026. Коммерческих предложений на BOM/colo/25G/DDoS нет; server costs — budget assumptions. Публичные tariffs: [Yandex Compute](https://yandex.cloud/ru/docs/compute/pricing) (updated09.09.2026), [Yandex Object Storage](https://yandex.cloud/ru/docs/storage/pricing) (updated16.09.2026), [MWS CDN](https://mws.ru/docs/cloud-platform/_includes/pricing/cdn.html) (updated25.08.2026), [Beget CDN](https://beget.com/ru/news/2026/obnovlenie-tarifikaczii-cdn-s-15-sentyabrya) (15.09.2026).
+
+| CAPEX | Основание | До, 399 серверов | После, 175 серверов |
+|---|---|---:|---:|
+| Servers | profile×budget price | 350–559м₽ | 214–317м₽ |
+| Spare parts | 10% server CAPEX | 35–56м₽ | 21–32м₽ |
+| Network/optics/racks/PDU/install | 15–25% servers+spares | 70–196м₽ | 35–87м₽ |
+| **CAPEX собственного BOM** | без CDN/S3/carrier/fiber | **455–811м₽** | **270–436м₽** |
+
+Потребляемая мощность по профилям: K8s 0,75кВт×41=30,75; PG-L 0,8×24=19,2; PG-M 0,55×18=9,9; PG-S 0,22×3=0,66; Redis 0,28×20=5,6; OpenSearch 0,55×18=9,9; Kafka 0,30×6=1,8; ClickHouse 0,27×16=4,32; L4 0,30×12=3,6; L7≈5,7; MGMT 0,20×5=1. Итого≈92,43кВт IT; PUE 1,5 даёт≈138,7кВт на вводе площадки. При бюджетном допущении 80–160тыс.₽/кВт·мес colocation стоит 7,4–14,8м₽/мес. 175 серверов по 1,5–2U занимают≈12–18 стоек. Тариф необходимо подтвердить у площадок.
+
+| OPEX | Basis | До из текущего §11 | После |
+|---|---|---:|---:|
+| Colocation/электропитание | 92,43кВт×80–160тыс.₽ | 20–56м₽/мес. при прежних 250–350кВт | 7,4–14,8м₽/мес. |
+| IP-транзит/DDoS | бюджетное допущение, нет тарифа SLA | 2–8 | 2–8м₽/мес. |
+| МежЦОДовые каналы | 2×25G; см. `C_25G` | 8–20м₽/мес. за 2×100G + кольцо | `C_25G`, тариф не предоставлен |
+| Трафик CDN | 53,7млнГБ×0,60–0,8418₽/ГБ | 32,2–45,2 | 32,2–45,2м₽/мес. |
+| S3: рабочие данные и backup | 935ТБ логически; три оплачиваемые региональные копии либо RF провайдера | 6,8м₽/мес. прежнее допущение | 6,21м₽/мес. (три копии); 2,07 при включённой репликации провайдера |
+| GET в S3 | 10 358–20 717 GET/с в среднем×0,46₽/10тыс. | 1,2–2,5 | 1,24–2,47м₽/мес. |
+| Исходящий трафик S3 origin | 5,37–10,74ПБ/мес.×1,67994₽/ГБ, публичный тариф-пример | 0–18 | 0–18,04м₽/мес. |
+| Чтение backup | допущение сверх обычного исходящего трафика | 1–5 | 0,5–2м₽/мес. |
+| Поддержка | 5–10% CAPEX серверов в год | 1,6–5,3 | 0,9–2,6м₽/мес. |
+| **OPEX без `C_25G`** | сумма без двойного учёта | **73–167м₽/мес.** | **46,3–99,3м₽/мес.** |
+| **OPEX за год без каналов** | ×12 | **876–2 004м₽/год** | **556–1 192м₽/год** |
+
+At public rates, CDN egress is53,7млнGB/month×0,60–0,8418₽/GB. Yandex storage2,376₽/GB-month; GET0,46₽/10k; example egress1,67994₽/GB. If separate regional copies are billed, S3 storage≈6,21м₽/mo; no paid copies beyond logical if provider replication included≈2,07м₽. Beget's per-resource request fee after1bn queries could be large at hundreds of billions of GET/month; it is not selected without negotiated terms. MWS public page gives traffic rate but not reserved capacity/geographic guarantees. Эти цены не являются коммерческим предложением.
+
+| Альтернатива (не суммировать) | CAPEX | Monthly OPEX | TCO3y | TCO5y | Price basis |
+|---|---:|---:|---:|---:|---|
+| Собственные серверы + colocation | 270–436м₽ | 46,3–99,3м₽ +`C_25G` | 1,94–4,01млрд₽ +36×`C_25G` | 3,05–6,39млрд₽ +60×`C_25G` | бюджетные цены профилей и сумма OPEX |
+| Аренда выделенных серверов | 0 | `Σ(количество_профиля×подтверждённая_месячная_цена_профиля)+managed services` | 36×месячный OPEX | 60×месячный OPEX | нет тарифа на эквивалентные профили; цену нельзя подтвердить |
+| Облако | 0 | `720×(vCPU×почасовая цена + RAM×почасовая цена + SSD + трафик + managed services)` | 36×месячный OPEX | 60×месячный OPEX | нет сопоставления физических ядер с vCPU и цены эквивалентных IOPS |
+
+Для оценки чувствительности облачного тарифа: публичный пример Yandex — 1,24₽/ч за vCPU со 100% гарантией и 0,33₽/ГБ·ч за RAM. При условном соответствии 6 184 физических ядер 6 184 vCPU только вычисления и RAM составили бы `720×(6 184×1,24+35 744×0,33)≈14,01м₽/мес.` Это не эквивалентная конфигурация и не коммерческое предложение. Пример выделенного сервера 108 vCPU/704ГБ/19,2ТБ за 668,96₽/ч не соответствует локальным NVMe, RAID и требованиям IOPS. Стоимость аренды и облака приведена формулой: нет подтверждённого тарифа для эквивалентной конфигурации. TCO учитывает только численно оценённые расходы собственного варианта и параметр `C_25G`.
+
+### 11.9. Итоговая сводка ресурсов
+
+Таблицы разделяют workload demand, RF/HA requirements and installed physical capacity. Shared physical server counted once. Managed S3/CDN/backup are excluded from own hardware.
+
+| Компонент | Расчётная потребность | После replication/HA | Установлено |
+|---|---|---|---|
+| Kubernetes/API/workers/platform | 1 247 CPU requests;1 628ГиБ; Prometheus/registry local disk≈2,66ТБ | site-local N+1 | 41 servers,2 624 cores,10 496ГиБ; SATA raw78,72ТБ |
+| Ingress | L4 q1 M1 4,3 effective cores/29ГБ; L7 q20 max44c/zone | L4,NGINX,Envoy2N | 24 servers,592c,2 112ГиБ; SATA raw23,04ТБ |
+| PostgreSQL | 37 masters,111 copies; max orders shard stored4,89ТБ | RF3, synchronous quorum; order capacity6,99ТБ/copy | 45 servers,2 136c,17 088ГиБ; NVMe875,52ТБ; SATA11,52ТБ |
+| Redis | primary data≈136ГБ chosen popularity scenario | RF2 four independent clusters | 20 servers,160c,1 024ГиБ; SATA raw16,32ТБ |
+| OpenSearch | products2,70–5,88 + candidates0,60–1,71ТБ/DC | RF2,2 generations,merge | 18 servers,432c,3 456ГиБ; NVMe276,48ТБ |
+| Kafka | 546,5ГБ logical/72ч | RF3,1,80ТБ stored | 6 servers,72c,384ГиБ; SATA11,52ТБ JBOD |
+| ClickHouse | 0,85ТБ compressed logical;4,25ТБ stored/merge | 8×2 replicas | 16 servers,128c,1 024ГиБ; NVMe30,72ТБ |
+| S3 | 390ТБ working +545ТБ backup model | three region copies if separately billable | managed external, no project servers |
+| CDN | 828,66Гбит/с peak, origin82,87–165,73 | provider PoP failover | managed external |
+| Backup | ≈545ТБ logical | 35d policy | managed bucket; no dedicated physical hosts |
+| Management | CP3, DCS5, Vault3 | 3/5 failure-domain quorum | 5 servers,40c,160ГиБ; SATA9,6ТБ |
+
+| Профиль | Логические экземпляры/host | Servers | CPU total | RAM total | NVMe raw | SATA raw | HDD raw | RAID/JBOD usable |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| K8s-W | pods | 41 | 2 624 | 10 496ГиБ | 0 | 78,72ТБ | 0 | 39,36ТБ |
+| MGMT | CP/DCS | 5 | 40 | 160ГиБ | 0 | 9,60ТБ | 0 | 4,80ТБ |
+| PG-L | 2 order copies | 24 | 1 536 | 12 288ГиБ | 737,28ТБ | 0 | 0 | 368,64ТБ |
+| PG-M | 3 DB instances | 18 | 576 | 4 608ГиБ | 138,24ТБ | 0 | 0 | 69,12ТБ |
+| PG-S | 3 reference instances | 3 | 24 | 192ГиБ | 0 | 11,52ТБ | 0 | 5,76ТБ |
+| Redis | 26 logical nodes/20 hosts | 20 | 160 | 1 024ГиБ | 0 | 16,32ТБ | 0 | 8,16ТБ |
+| OpenSearch | 2 cluster nodes/host | 18 | 432 | 3 456ГиБ | 276,48ТБ | 0 | 0 | 138,24ТБ |
+| Kafka | broker/host | 6 | 72 | 384ГиБ | 0 | 11,52ТБ | 0 | 11,52ТБ |
+| ClickHouse | 8×2 | 16 | 128 | 1 024ГиБ | 30,72ТБ | 0 | 0 | 15,36ТБ |
+| L4 | one per zone | 12 | 96 | 768ГиБ | 0 | 11,52ТБ | 0 | 5,76ТБ |
+| L7 | NGINX+Envoy/zone | 12 | 496 | 1 344ГиБ | 0 | 11,52ТБ | 0 | 5,76ТБ |
+| **Итого** | — | **175** | **6 184** | **35 744ГиБ** | **1 182,72ТБ** | **150,72ТБ** | **0** | **672,48ТБ** |
+
+Raw local=1 333,44ТБ. NVMe=737,28+138,24+276,48+30,72=1 182,72ТБ; SATA=78,72+9,6+11,52+16,32+11,52+11,52+11,52=150,72ТБ; HDD=0. RAID/JBOD usable=672,48ТБ. HDD отсутствует, поскольку databases требуют SSD, а объектное и резервное хранение managed. External providers do not add own physical disks.
+
+| Компонент | До (физические серверы) | После | Изменение |
 |---|---:|---:|---:|
-| Kubernetes worker | 31 | 1,45 | 44,95 |
-| PostgreSQL | 111 | 1,65 | 183,15 |
-| Redis | 24 | 1,35 | 32,40 |
-| OpenSearch | 36 | 1,80 | 64,80 |
-| Kafka broker | 6 | 1,60 | 9,60 |
-| ClickHouse | 16 | 2,10 | 33,60 |
-| Kafka Connect | 4 | 0,65 | 2,60 |
-| Edge/L4 | 12 | 0,55 | 6,60 |
-| **Основное оборудование** | **240** | — | **377,70** |
+| Kubernetes workers | 38 | 41 | +3, capacity-based local sizing |
+| PostgreSQL | 111 | 45 | −66; logical copies remain111 |
+| Redis | 48 | 20 | −28; logical nodes remain26 |
+| OpenSearch | 36 | 18 | −18; two clusters/DC remain |
+| Kafka | 6 | 6 | 0 |
+| ClickHouse | 16 | 16 | 0 |
+| Ingress L4+NGINX+Envoy | 144 | 24 | −120; L7 consolidated by zone |
+| Management | 0 separately counted | 5 | +5; control-plane/DCS quorum |
+| **Итого** | **399** | **175** | **−224** |
 
-Расчёт по ЦОД использует цены из таблицы выше. Например, для Москвы-1: `6 × 1,45 + 19 × 1,65 + 4 × 1,35 + 6 × 1,80 + 1 × 1,60 + 3 × 2,10 + 1 × 0,65 + 2 × 0,55 = 65,90 млн ₽`.
+| Метрика | До исправления текущего §11 | После | Δ |
+|---|---:|---:|---:|
+| Physical servers | 399 | 175 | −224 (−56%) |
+| Physical CPU cores | 7 408 | 6 184 | −1 224 (−17%) |
+| RAM | 51 776ГиБ | 35 744ГиБ | −16 032ГиБ (−31%) |
+| NVMe raw | 2 273,28ТБ | 1 182,72ТБ | −1 090,56ТБ (−48%) |
+| SATA SSD raw | 291,84ТБ | 150,72ТБ | −141,12ТБ (−48%) |
+| HDD raw | 0 | 0 | 0 |
+| Local RAID/JBOD usable | ≈1 305ТБ | 672,48ТБ | −≈632ТБ |
+| CAPEX | 455–811м₽ | 270–436м₽ | −185…−375м₽ |
+| OPEX в месяц без тарифа каналов | 73–167м₽ | 46,3–99,3м₽ | основная доля — CDN/S3 |
+| TCO за 3 года | 3,08–6,82млрд₽ | 1,94–4,01млрд₽ +36×`C_25G` | без тарифа каналов |
+| TCO за 5 лет | 4,84–10,83млрд₽ | 3,05–6,39млрд₽ +60×`C_25G` | без тарифа каналов |
 
-| ЦОД | Worker | PostgreSQL | Redis | OpenSearch | Kafka | ClickHouse | Kafka Connect | Edge/L4 | Всего серверов | Закупка, млн ₽ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Москва-1 | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 | 65,90 |
-| Москва-2 | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 | 65,90 |
-| Санкт-Петербург | 4 | 18 | 4 | 6 | 1 | 2 | 0 | 2 | 37 | 58,60 |
-| Краснодар | 6 | 19 | 4 | 6 | 1 | 3 | 1 | 2 | 42 | 65,90 |
-| Новосибирск | 6 | 18 | 4 | 6 | 1 | 3 | 1 | 2 | 41 | 64,25 |
-| Владивосток | 3 | 18 | 4 | 6 | 1 | 2 | 0 | 2 | 36 | 57,15 |
-| **Итого** | **31** | **111** | **24** | **36** | **6** | **16** | **4** | **12** | **240** | **377,70** |
+**Программная арифметическая проверка:** profiles `41+5+24+18+3+20+18+6+16+12+12=175`; CPU `2 624+40+1 536+576+24+160+432+72+128+96+496=6 184`; RAM `10 496+160+12 288+4 608+192+1 024+3 456+384+1 024+768+1 344=35 744ГиБ`; disk sums above; physical site totals `32+31+29+29+28+26=175`. Control values: `882 500×2,376=2 096 820₽`; trace0,1%=8,32GB/day,30d/4=62,4GB; log249,49GB/30d; image3m/day=34,72/s; pickup0,000060ТБ; site peaks15 039,94/12 834,08/6 417,04/12 834,08/12 834,08/3 208,52; CH2,55ТБ raw/30d and0,85ТБ compressed. CAPEX/OPEX/TCO use displayed ranges and exact multipliers; managed service physical replication is not counted twice.
 
-К стоимости рабочих узлов добавляется предварительный денежный резерв **10% ЗИП** и **3,00 млн ₽** на доставку, монтаж, маркировку и пусконаладку:
+**Оставшиеся допущения и ограничения:** application CPU per core/latencies; API fan-out and local rate distribution; product popularity/cache hit; exact PG column widths, DB cache miss and skew; OpenSearch document mapping and max prefetch rate; Redis measured memory overhead; event message size/compression; ClickHouse compression/MV/retention; image transform CPU and derivatives; S3 billable cross-region replication/version lifecycle; 20k Prometheus series/DC; logging/trace background volume; ingress joint TLS+HTTP benchmark; L4 connection lifetime/socket state; confirmed 25G routes, hardware/colo prices and provider CDN/S3 capacity. Ни один пункт не выдаётся за измерение.
 
-| Статья | Стоимость, млн ₽ |
-|---|---:|
-| 240 рабочих серверов | 377,70 |
-| ЗИП 10% | 37,77 |
-| Доставка, монтаж и пусконаладка | 3,00 |
-| **Промежуточный CAPEX серверной части** | **418,47** |
-
-Резерв 10% не заменяет физический ЗИП. Итоговый BOM должен округлить запас до целых совместимых узлов и FRU каждого типа: минимум диски, БП, вентиляторы, NIC/оптика и по одному узлу для конфигураций с длительным сроком поставки. Стоимость после такого округления пересчитывается.
-
-Сумма 418,47 млн ₽ не является полным CAPEX запуска. В `CAPEX_aux` обязательно входят физические хосты отдельного management-кластера для трёх control-plane VM и пяти участников Patroni DCS, а также backup/object storage, ToR/leaf-spine-коммутаторы, маршрутизаторы/firewall, management network, оптика и кабели, стойки/PDU и лицензии/поддержка. До появления их BOM полный CAPEX обозначается `418,47 млн ₽ + CAPEX_aux`, а не одной точной суммой.
-
-При сроке амортизации 36 месяцев основное оборудование создаёт `377,70 / 36 ≈ 10,49 млн ₽/мес` амортизационных расходов. Амортизируемая база и сроки отдельно определяются для серверов, ЗИП, сетевого оборудования и пусконаладки с учётом гарантии и ресурса NVMe. Сюда не входят аренда стоек, электроэнергия, каналы, DDoS-защита, запасные части сверх ЗИП и работа персонала.
-
-### 11.5. Сеть: аренда каналов или своя ВОЛС
-
-Изображения отдаются через CDN, поэтому между ЦОД не нужно передавать полный пик 828,66 Гбит/с. Сеть между площадками несёт API, PostgreSQL WAL, Kafka replication, ClickHouse replication, Redis, backup и служебный трафик. `2 × 100 Гбит/с` — исходная бюджетная гипотеза, а не результат sizing: каждый канал работает как самостоятельный failure domain и должен выдерживать весь production-пик при отказе второго, то есть рабочая гарантированная ёмкость пары считается как 100 Гбит/с, а не 200.
-
-До заказа для каждого направления составляется traffic matrix:
-
-$$
-B_{required}=1{,}25\cdot(B_{API}+B_{WAL}+B_{Kafka}+B_{CH}+B_{Redis}+B_{service})+B_{backup,limited}.
-$$
-
-Каждый компонент измеряется на пике, backup ограничивается QoS и выделенным окном, а условие приёмки — `B_required ≤ 70 Гбит/с` на одном канале, чтобы сохранить запас на burst и reroute. Если условие не выполняется, заказывается большая полоса до закупки оборудования.
-
-Публичные тарифы показывают городской канал 1 Гбит/с от 40 тыс. ₽/мес, а каналы до 10 Гбит/с доступны в точках присутствия [[33]](#source33). Для тёмного волокна до 90 км ориентир составляет 60–110 тыс. ₽/мес в зависимости от числа волокон [[31]](#source31), [[34]](#source34). Междугородние 100-гигабитные лямбды рассчитываются операторами по запросу, поэтому суммы ниже являются бюджетом, а не офертой.
-
-#### Аренда каналов
-
-| Сетевая статья | Расчёт | Бюджет, млн ₽/мес |
-|---|---:|---:|
-| Internet/IP-transit для API | 6 ЦОД × 2 оператора × 0,15 млн ₽ | 1,80 |
-| Москва-1 — Москва-2 | 2 × 100 Гбит/с | 0,60 |
-| Москва — Санкт-Петербург | 2 × 100 Гбит/с | 1,20 |
-| Москва — Краснодар | 2 × 100 Гбит/с | 1,60 |
-| Москва — Новосибирск | 2 × 100 Гбит/с | 2,40 |
-| Новосибирск — Владивосток | 2 × 100 Гбит/с | 2,40 |
-| Cross-connect публичного доступа | 12 Internet-вводов × 25 тыс. ₽ | 0,30 |
-| **Базовый бюджет изображённого дерева** | — | **10,30** |
-
-МежЦОДовые cross-connect/порты должны быть включены в коммерческие предложения операторов; если они оплачиваются отдельно, бюджет 10,30 млн ₽ увеличивается. Internet-полоса, DDoS-защита и цена каждого 100G-направления подтверждаются КП, поскольку приведённые публичные ориентиры 1–10 Гбит/с не подтверждают стоимость междугородней 100G-лямбды.
-
-Единовременно за подключение, оптические кроссы, модули и пусконаладку предварительно закладывается **2,40 млн ₽ CAPEX**. Пять перечисленных направлений образуют дерево: два оператора защищают от отказа линии, но не дают обхода аварийного узла или общего коридора. Поэтому production-вариант должен замкнуть топологию дополнительным географически независимым направлением Владивосток — Москва либо эквивалентным маршрутом, рассчитанным по traffic matrix. Его цена обозначается `OPEX_ring` и добавляется к 10,30 млн ₽ после КП. Перед заключением договора проверяются SRLG/карты трасс, SLA, MTTR, DDoS-защита и failover без перегрузки оставшихся рёбер.
-
-#### Строительство собственной ВОЛС
-
-Оценочная длина одной цепочки маршрутов равна `50 + 700 + 1 350 + 3 300 + 3 700 = 9 100 км`; удвоение этой цепочки даёт два линейных пути, но не обход аварийного города и потому не является полной отказоустойчивой топологией. Значение **18 200 км** ниже — только нижняя граница для сравнения; длина и стоимость замыкающего географически независимого маршрута добавляются после трассировки. Рыночная оценка строительства магистральной ВОЛС составляет около **1 млн ₽/км**, но на реках, в скальном грунте и вечной мерзлоте цена может вырасти в несколько раз [[32]](#source32). Отдельно оплачиваются проектирование, права прохода, размещение на опорах, аварийный запас и обслуживание [[35]](#source35).
-
-| Статья собственной сети | Расчёт | Стоимость, млрд ₽ |
-|---|---:|---:|
-| Строительство двух трасс | 18 200 км × 1 млн ₽/км | 18,20 |
-| DWDM, усилители, кроссы и запас модулей | бюджет | 0,60 |
-| Проектирование, согласования и права прохода | 15% от строительства и оборудования | 2,82 |
-| Резерв на сложные участки | 10% | 2,16 |
-| **Итого CAPEX собственной ВОЛС** | — | **23,78** |
-
-Ежегодное обслуживание, аварийные бригады, аренда опор и земли предварительно приняты равными 3% CAPEX: `23,78 × 3% / 12 ≈ 59,45 млн ₽/мес`. Ставка 3% и бюджет DWDM 0,60 млрд ₽ должны быть подтверждены сметой регенераторов, площадок, питания и аварийных бригад. Это выше базового бюджета аренды каналов ещё до учёта амортизации сети.
-
-**Вывод:** базовый бюджет аренды межЦОДовых каналов и IP-transit составляет **10,30 млн ₽/мес + OPEX_ring**. Строительство нижней границы 18,2 тыс. км собственных трасс потребует не менее **23,78 млрд ₽ CAPEX** плюс стоимость замыкающего маршрута и создаст отдельную операторскую функцию. Для шести ЦОД аренда экономически целесообразнее; своя ВОЛС имеет смысл только для оператора связи или при совместном строительстве с владельцем готовой линейной инфраструктуры.
-
-### 11.6. Окупаемость собственной сети
-
-Сравнение проводится в одинаковых границах. IP transit, публичные cross-connect и DDoS нужны в обоих вариантах и относятся к общему `OPEX_common`; они не создают экономии собственной ВОЛС. Из базовых 10,30 млн ₽/мес общий известный OPEX равен `1,80 + 0,30 = 2,10 млн ₽/мес`, а аренда межгородского транспорта — 8,20 млн ₽/мес. Цена замыкающего маршрута пока обозначена `OPEX_ring`; тот же уровень связности должен быть заложен и в CAPEX собственной сети.
-
-| Показатель | Аренда каналов | Собственная ВОЛС (нижняя граница) |
-|---|---:|---:|
-| Начальный CAPEX | 2,40 млн ₽ | ≥23 780,00 млн ₽ |
-| Общий ежемесячный OPEX | `2,10 + 8,20 + OPEX_ring` | ≥`2,10 + 59,45` млн ₽ |
-| Сравниваемый транспортный OPEX | `8,20 + OPEX_ring` | ≥59,45 млн ₽ |
-
-Обычный срок окупаемости рассчитывается как:
-
-$$
-T=\frac{CAPEX_{own}-CAPEX_{rent}}{OPEX_{rent}-OPEX_{own}}.
-$$
-
-По известной части знаменатель равен `8,20 − 59,45 = −51,25 млн ₽/мес`. Точная разница станет известна после КП на `OPEX_ring`; собственная сеть не окупается при `OPEX_ring < 51,25 млн ₽/мес`. Даже до добавления её замыкающего маршрута собственный вариант имеет CAPEX не менее 23,78 млрд ₽, поэтому вывод формулируется как результат текущих допущений, а не универсальный факт.
-
-Если нереалистично считать обслуживание собственной ВОЛС бесплатным и временно не учитывать неизвестный `OPEX_ring`, идеализированная оценка составит:
-
-$$
-T_{ideal}=\frac{23\,780-2{,}40}{8{,}20}\approx2\,899{,}7\ \text{месяца}\approx241{,}6\ \text{года}.
-$$
-
-Для инвестиционного решения вместо простого payback строится 20-летний TCO/NPV по единой топологии: дисконтируются CAPEX и OPEX, учитываются рост тарифов, модернизация DWDM, налоги, аварии, остаточная стоимость и разные сроки службы. До получения КП расчёт выше является сценарной нижней границей. В рамках принятых допущений для проекта выбирается **аренда каналов**, а строительство собственной межрегиональной ВОЛС отклоняется.
+**Неисправимые без правки §§1–10:** §6.5 profile8ТБ/4ТБ usable для order node не покрывает максимальный shard с индексовым, WAL, temp и MVCC sizing; §9 API N+1 не обещает полный throughput после отказа зоны; OpenSearch максимальный prefetch scenario чуть выше conservative node throughput; S3/CDN contracts must confirm separately billed cross-DC copies, PoP capacity/geography and egress; inter-DC tree has no independent Vladivostok path. Эти ограничения перечислены без изменения предыдущих разделов.
 
 ## Список источников
 1. <a id="source1"> https://corp.ozon.ru/ru/sth/ozon-pokazyvaet-pribyl-chetvertyy-kvartal-podryad-5a3eed7d?__rr=3</a>
